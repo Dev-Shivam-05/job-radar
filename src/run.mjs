@@ -1,5 +1,5 @@
 // One radar run (docs in README.md; spec: the engine repo's docs/spec/radar-wide.md, phase 19).
-// Read every due source → rules → new and posted ≤ 72 h → Telegram, at most 25 a day, newest first.
+// Read every due source → rules → new, posted ≤ 72 h and a profile score ≥ 3 → Telegram, at most 25 a day (3 per company), best fit first.
 import { existsSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { dropReason, hourly, isFresh } from './filter.mjs';
@@ -10,13 +10,16 @@ import { radarMessage } from './message.mjs';
 import { enrich, readBoard } from './sources/boards.mjs';
 import { readHimalayas } from './sources/himalayas.mjs';
 import { readJobicy } from './sources/jobicy.mjs';
+import { profileScore } from './score.mjs';
 import {
-  SEEN_KEEP_DAYS, addSent, allCompanies, appendDay, companyKey, isDuplicate, loadPending, loadRun, loadSeen, loadSources,
-  savePending, saveRun, saveSeen, saveSources, sentOn, sentRolesOn,
+  SEEN_KEEP_DAYS, allCompanies, appendDay, companyKey, loadPending, loadRun, loadSeen, loadSources, roleKey, savePending,
+  saveRun, saveSeen, saveSources, sentByCompanyOn, sentOn, sentRolesSince,
 } from './store.mjs';
 import { sendMessage } from './telegram.mjs';
 
 export const MAX_SENT_PER_DAY = 25; // W7
+// v2: Bosch, HPE and NielsenIQ took 37% of the first 1,201 messages; one company may fill at most 3 of a day's 25.
+export const MAX_PER_COMPANY_PER_DAY = 3;
 export const PAUSE_MS = 1000; // phase-18 R3: 1 s between requests to the same host
 const SEND_PAUSE_MS = 1100; // Telegram allows about one message a second to one chat
 const QUIET_FROM = 23 * 60; // phase-18 R9, same hours as the freelance desk
@@ -114,10 +117,20 @@ export async function runRadar({ get = requestJson, env = process.env, send = se
     fresh[i].hourly = hourly(fresh[i]) || Boolean(fresh[i].hourlyPay);
     delete fresh[i].detail;
   }
-  // A Workday role listed as "2 Locations" is kept only if its real locations pass (or could not be read).
+  // A Workday role listed as "2 Locations" is kept only if its real locations pass. v2: one whose detail could not be
+  // read is dropped, not sent as "Several locations" (a US role needing a security clearance went out that way).
+  // Then the profile score (src/score.mjs), now that the description is known; low scores are recorded, not sent.
   for (let i = fresh.length - 1; i >= 0; i--) {
-    if (fresh[i].locationPending) fresh[i].location = 'Several locations';
-    else if (dropReason(fresh[i])) fresh.splice(i, 1);
+    const job = fresh[i];
+    const early = job.locationPending ? 'location-unchecked' : dropReason(job);
+    const scored = early ? null : profileScore(job);
+    if (early || scored.drop) {
+      out.filtered = (out.filtered ?? 0) + 1;
+      appendDay(t.date, { ...job, ...(scored ?? {}) }, 'filtered', nowMs, early ?? scored.drop);
+      fresh.splice(i, 1);
+      continue;
+    }
+    Object.assign(job, { score: scored.score, why: scored.why, years: scored.years });
   }
 
   const pending = loadPending();
@@ -136,18 +149,35 @@ export async function runRadar({ get = requestJson, env = process.env, send = se
     // A day-only "Posted today" is stamped with the read time; placing it mid-day keeps it from outranking a role
     // posted 10 minutes ago with an exact time.
     const newest = (j) => (j.postedMs ?? j.firstSeenMs) - (j.dayOnly ? 12 * HOUR_MS : 0);
-    const queue = Object.values(pending).sort((a, b) => newest(b) - newest(a));
-    let room = MAX_SENT_PER_DAY - sentOn(t.date);
-    // The same role on a company board and on Himalayas or Jobicy has two keys; send it once a day.
-    const sentRoles = sentRolesOn(t.date);
-    for (const job of queue) {
-      if (isDuplicate(sentRoles, job)) {
+    // v2: best fit first, newest second. A role held from before v2 has no score yet.
+    for (const job of Object.values(pending)) {
+      if (job.score != null) continue;
+      const scored = profileScore(job);
+      if (scored.drop) {
+        appendDay(t.date, { ...job, ...scored }, 'filtered', nowMs, scored.drop);
         delete pending[job.key];
-        out.duplicate = (out.duplicate ?? 0) + 1;
+        out.filtered = (out.filtered ?? 0) + 1;
+      } else Object.assign(job, { score: scored.score, why: scored.why, years: scored.years });
+    }
+    const queue = Object.values(pending).sort((a, b) => (b.score ?? 0) - (a.score ?? 0) || newest(b) - newest(a));
+    let room = MAX_SENT_PER_DAY - sentOn(t.date);
+    // v2: a company + title sent in the last 14 days (any source, any city) is not sent again; the same title twice
+    // in this queue goes out once, naming the other places.
+    const recent = sentRolesSince(t.date);
+    const perCompany = sentByCompanyOn(t.date);
+    const groups = new Map();
+    for (const job of queue) groups.set(roleKey(job), [...(groups.get(roleKey(job)) ?? []), job]);
+    for (const [rk, [job, ...twins]] of groups) {
+      for (const twin of twins) delete pending[twin.key];
+      if (recent.has(rk)) {
+        delete pending[job.key];
+        out.duplicate = (out.duplicate ?? 0) + 1 + twins.length;
         continue;
       }
-      if (room <= 0) {
-        appendDay(t.date, job, 'over_limit', nowMs);
+      out.duplicate = (out.duplicate ?? 0) + twins.length;
+      job.more = [...new Set(twins.map((tw) => tw.location).filter((l) => l && l !== job.location))];
+      if (room <= 0 || (perCompany.get(job.company) ?? 0) >= MAX_PER_COMPANY_PER_DAY) {
+        appendDay(t.date, job, 'over_limit', nowMs, room <= 0 ? 'day_cap' : 'company_cap');
         delete pending[job.key];
         out.over_limit++;
         continue;
@@ -160,7 +190,8 @@ export async function runRadar({ get = requestJson, env = process.env, send = se
         break;
       }
       appendDay(t.date, job, 'sent', nowMs);
-      addSent(sentRoles, job);
+      recent.add(rk);
+      perCompany.set(job.company, (perCompany.get(job.company) ?? 0) + 1);
       delete pending[job.key];
       out.sent++;
       room--;

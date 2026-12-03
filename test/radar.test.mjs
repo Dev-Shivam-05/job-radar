@@ -94,7 +94,7 @@ describe('run', () => {
     dir = mkdtempSync(join(tmpdir(), 'radar-'));
     process.env.RADAR_STATE_DIR = dir;
   });
-  const role = (id, postedMs, extra = {}) => ({ key: `ashby:acme:${id}`, company: 'Acme', ats: 'ashby', title: 'Software Engineer', location: 'Bengaluru, India', text: '', url: `https://jobs/${id}`, postedMs, dayOnly: false, employment: 'FullTime', ...extra });
+  const role = (id, postedMs, extra = {}) => ({ key: `ashby:acme:${id}`, company: 'Acme', ats: 'ashby', title: 'AI Engineer', location: 'Bengaluru, India', text: '', url: `https://jobs/${id}`, postedMs, dayOnly: false, employment: 'FullTime', ...extra });
   const source = (jobs) => [{ key: 'ashby:acme', host: 'ashby', read: async () => jobs() }];
   const env = { RADAR: 'on' };
   const day = (date) => readFileSync(join(dir, 'days', `${date}.jsonl`), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
@@ -127,7 +127,8 @@ describe('run', () => {
 
   it('W7: the 26th role of a day is not sent and is recorded over_limit, newest first', async () => {
     const sent = [];
-    const jobs = Array.from({ length: 30 }, (_, i) => role(i, T - (i + 1) * 60000));
+    // v2: 30 different companies and titles, so neither the per-company cap nor the duplicate rule applies.
+    const jobs = Array.from({ length: 30 }, (_, i) => role(i, T - (i + 1) * 60000, { company: `Co${i}`, title: `AI Engineer (Team ${i})` }));
     const r = await runRadar({ env, nowMs: T, send: async (m) => sent.push(m), sources: source(() => jobs) });
     assert.equal(r.sent, MAX_SENT_PER_DAY);
     assert.equal(r.over_limit, 5);
@@ -258,8 +259,8 @@ it('a day-only "Posted today" does not outrank a role with an exact time from mi
   process.env.RADAR_STATE_DIR = mkdtempSync(join(tmpdir(), 'radar-'));
   const sent = [];
   const jobs = [
-    { key: 'workday:w:1', company: 'W', ats: 'workday', title: 'Software Engineer', location: 'Pune, India', url: 'https://w/1', postedMs: T, dayOnly: true, ageDays: 0 },
-    { key: 'ashby:a:1', company: 'A', ats: 'ashby', title: 'Software Engineer', location: 'Pune, India', url: 'https://a/1', postedMs: T - 10 * 60000, dayOnly: false },
+    { key: 'workday:w:1', company: 'W', ats: 'workday', title: 'AI Engineer', location: 'Pune, India', url: 'https://w/1', postedMs: T, dayOnly: true, ageDays: 0 },
+    { key: 'ashby:a:1', company: 'A', ats: 'ashby', title: 'AI Engineer', location: 'Pune, India', url: 'https://a/1', postedMs: T - 10 * 60000, dayOnly: false },
   ];
   await runRadar({ env: { RADAR: 'on' }, nowMs: T, send: async (m) => sent.push(m), sources: [{ key: 's', host: 's', read: async () => jobs }] });
   assert.match(sent[0], /https:\/\/a\/1/);
