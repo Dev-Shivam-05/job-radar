@@ -100,8 +100,9 @@ export async function readBoard(c, { get, nowMs, pause }) {
   let total = 0; // Workday sends the total on the first page only; later pages say 0.
   for (let page = 0; page < WORKDAY_MAX_PAGES; page++) {
     if (page > 0) await pause();
+    // transport 'node': Workday refuses Node's fetch with HTTP 429 (src/lib/http.mjs).
     const { body } = await get('workday', url, {
-      method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' },
+      method: 'POST', transport: 'node', headers: { 'content-type': 'application/json', accept: 'application/json' },
       body: JSON.stringify({ appliedFacets: {}, limit: WORKDAY_PAGE, offset: page * WORKDAY_PAGE, searchText: '' }),
     }, { delays: [] });
     const rows = body?.jobPostings ?? [];
@@ -115,7 +116,7 @@ export async function readBoard(c, { get, nowMs, pause }) {
 // The description, for the hourly tag (W8) and the /apply kit. Only for new roles that passed the filters.
 export async function enrich(j, { get }) {
   if (!j.detail) return j;
-  const { body } = await get(`${j.ats} detail`, j.detail, { headers: { accept: 'application/json' } }, { delays: [] });
+  const { body } = await get(`${j.ats} detail`, j.detail, { headers: { accept: 'application/json' }, ...(j.ats === 'workday' ? { transport: 'node' } : {}) }, { delays: [] });
   let text = '';
   if (j.ats === 'workday') text = htmlToText(body?.jobPostingInfo?.jobDescription ?? '');
   else if (j.ats === 'greenhouse') text = htmlToText(htmlToText(body?.content ?? '')); // escaped HTML: decode twice
