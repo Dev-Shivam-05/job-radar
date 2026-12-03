@@ -20,16 +20,23 @@ Not read: LinkedIn, Naukri, Indeed, Glassdoor, Wellfound, Upwork, Freelancer.com
 - Title is not from a domain outside the profile: firmware, embedded, hardware, ASIC, SAP, PLC, support, presales and
   the others in [`src/score.mjs`](src/score.mjs).
 - Location names India or an Indian city, or anywhere / worldwide / global / APAC / Asia, or just "Remote". A Workday
-  "2 Locations" role whose places could not be read is not sent.
-- Posted in the last 72 hours. A source without dates: only roles that appear after its first read.
+  "2 Locations" role is read again on the next runs (6 tries) when its places could not be read, then dropped.
+- Posted in the last 72 hours. A source without dates: only roles that appear after its first read. Himalayas'
+  `pubDate` is the last update, so its messages say "Updated", not "Posted".
 - **Profile score ≥ 3** ([`src/score.mjs`](src/score.mjs)): skill words in the title (AI 3, full stack 3, Node.js 3,
   React / TypeScript / Python / backend / automation / builder / entry level 2, mobile and software 1), +1 per CV skill
   in the description (at most +4), −2 for a different specialism (QA, security, Java, data engineering…), −1 for level
-  II and for a post asking 2–3 years. A post asking 4+ years is dropped.
+  II and for a post asking 2–3 years. A post asking 4+ years is dropped; years in a sentence that says "preferred" or
+  "a plus" do not count, and the smallest number stated is used, so an unclear post is sent.
 - Best score first, newest second. At most 25 messages per IST day and **3 per company**; 23:00–07:00 IST messages
-  wait until 07:00.
-- **One role, one message**: a company + title already sent in the last 14 days (any source) is not sent again, and
-  the same title in several cities is one message naming the other cities.
+  wait until 07:00. A role over a cap stays queued (written down once as `over_limit`) and goes out later while it is
+  still 72 hours fresh.
+- **One role, one message**: a company + title sent in the last 14 days is not sent again when it is the same place
+  or the same application link (a cross-post); the same title in a new city goes out. The same title in several cities
+  in one run is one message with each city's link (up to 3). Every suppressed role is written down as `duplicate`.
+- A board that fails 3 runs in a row waits 20 min, then 40, 80 … (at most 8 h) before the next try; one good read
+  resets it (`fails`, `next_try` in `sources.json`).
+- A long title or pay text is cut so the link and the `/apply_` command always fit in Telegram's 4,096 characters.
 - Each message says why it matched: `Match: AI · Node.js · React · asks 1+ years`.
 - `💰 Hourly / contract` when the role is marked contract, contractor, part-time, temporary or freelance, or the text
   mentions hourly pay, freelance, a contract role or a paid trial.

@@ -57,11 +57,18 @@ const TEXT_TERMS = [
 export const TEXT_CAP = 4;
 
 // "3+ years", "3-5 years of experience", "minimum 4 years": the smallest number of years the post asks for, read only
-// next to the word experience so "founded 10 years ago" does not count. null = not stated.
+// next to the word experience so "founded 10 years ago" does not count. null = not stated. The smallest number keeps
+// the 4+ drop safe: "5 years overall, 1 year of Python" reads 1 and is not dropped (an unclear post is sent).
+// v2 review round 2: a number in a sentence that says preferred / nice to have / a plus is not a requirement.
+const NOT_REQUIRED = /\b(preferred|preferably|nice[- ]to[- ]have|a plus|bonus|ideally|desirable|good to have)\b/i;
 export function yearsAsked(text) {
   let min = null;
+  const all = String(text ?? '');
   const re = /(?:(\d{1,2})\s*\+?\s*(?:[-–to]+\s*\d{1,2}\s*)?\+?\s*(?:years?|yrs?)\b[^.\n]{0,40}?\bexperience|\bexperience\b[^.\n]{0,30}?\b(?:of\s+)?(?:at least|minimum(?: of)?|min\.?)?\s*(\d{1,2})\s*\+?\s*(?:[-–to]+\s*\d{1,2}\s*)?\+?\s*(?:years?|yrs?)\b|\b(?:at least|minimum(?: of)?)\s*(\d{1,2})\s*\+?\s*(?:years?|yrs?)\b)/gi;
-  for (const m of String(text ?? '').matchAll(re)) {
+  for (const m of all.matchAll(re)) {
+    const from = Math.max(all.lastIndexOf('.', m.index), all.lastIndexOf('\n', m.index)) + 1;
+    const ends = [all.indexOf('.', m.index + m[0].length), all.indexOf('\n', m.index + m[0].length)].filter((x) => x >= 0);
+    if (NOT_REQUIRED.test(all.slice(from, ends.length ? Math.min(...ends) : all.length))) continue;
     const n = Number(m[1] ?? m[2] ?? m[3]);
     if (n >= 0 && n <= 20) min = min == null ? n : Math.min(min, n);
   }

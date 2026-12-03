@@ -30,7 +30,10 @@ export const toJob = (j) => ({
   location: `Remote · ${j.locationRestrictions?.length ? j.locationRestrictions.join(', ') : 'worldwide'}`,
   text: htmlToText(j.description ?? j.excerpt ?? ''),
   url: j.applicationLink ?? j.guid,
+  // v2: Himalayas documents pubDate as "when the job was last updated", not when it was posted (checked 2026-12-03 on
+  // himalayas.app/docs/remote-jobs-api). The 72 h rule runs on it, and the message says "Updated", not "Posted".
   postedMs: j.pubDate ? j.pubDate * 1000 : null,
+  updatedOnly: true,
   employment: j.employmentType ?? null,
   pay: payText(j),
   hourlyPay: j.salaryPeriod === 'hourly',

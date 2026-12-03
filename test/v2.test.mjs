@@ -13,7 +13,7 @@ const { requestJson, USER_AGENT } = await import('../src/lib/http.mjs');
 const { profileScore, yearsAsked, MIN_SCORE } = await import('../src/score.mjs');
 const { dropReason } = await import('../src/filter.mjs');
 const { radarMessage, shortPlace } = await import('../src/message.mjs');
-const { runRadar, MAX_PER_COMPANY_PER_DAY } = await import('../src/run.mjs');
+const { runRadar, MAX_PER_COMPANY_PER_DAY, BACKOFF_MAX_MS } = await import('../src/run.mjs');
 const { appendDay } = await import('../src/store.mjs');
 const himalayas = await import('../src/sources/himalayas.mjs');
 
@@ -69,6 +69,9 @@ describe('profile score', () => {
     assert.equal(yearsAsked('Minimum 4 years in backend development'), 4);
     assert.equal(yearsAsked('Experience: 1-3 years'), 1);
     assert.equal(yearsAsked('The company was founded 10 years ago.'), null);
+    assert.equal(yearsAsked('4+ years of experience preferred. Strong Python.'), null, 'preferred is not a requirement');
+    assert.equal(yearsAsked('Must have 2 years of experience. 5+ years of experience with Kafka is a plus.'), 2);
+    assert.equal(yearsAsked('5 years software experience; 1 year Python experience'), 1, 'unclear posts are not dropped');
     assert.equal(scoreOf('AI Engineer', 'At least 5 years of experience building ML systems.').drop, 'experience');
     const entry = scoreOf('Software Engineer', '0-1 years of experience. Python.');
     assert.ok(entry.why.includes('Entry level'));
@@ -89,6 +92,13 @@ describe('message', () => {
     const m = radarMessage({ company: 'Acme', ats: 'ashby', title: 'AI Engineer', location: 'Pune, India', postedMs: T - H, url: 'https://a/1', key: 'ashby:acme:1', why: ['AI', 'Python'], years: 2, more: ['Chennai, India'] }, T);
     assert.match(m, /\nMatch: AI · Python · asks 2\+ years\n/);
     assert.match(m, /\nSame title also open in: Chennai, India\n/);
+  });
+
+  it('a huge title can never cut the link or the /apply command', () => {
+    const m = radarMessage({ company: 'Acme', ats: 'greenhouse', title: 'AI Engineer '.repeat(600), location: 'India', postedMs: T - H, url: 'https://boards.greenhouse.io/acme/jobs/1', key: 'greenhouse:acme:1', pay: '$'.repeat(5000) }, T);
+    assert.ok(m.length <= 4096, String(m.length));
+    assert.match(m, /\nhttps:\/\/boards\.greenhouse\.io\/acme\/jobs\/1\nApplication kit: \/apply_[0-9a-f]{6}$/);
+    assert.ok(m.split('\n')[0].length < 260, 'title capped');
   });
 });
 
@@ -116,23 +126,106 @@ describe('run v2', () => {
     assert.equal(rows().filter((x) => x.reason === 'company_cap').length, 5 - MAX_PER_COMPANY_PER_DAY);
   });
 
-  it('the same title in two cities is one message naming both', async () => {
+  it('a capped role stays queued, is written down once, and goes out the next day while still fresh', async () => {
+    const sent = [];
+    await run(Array.from({ length: 5 }, (_, i) => role(i + 1)), sent);
+    const again = await run([], sent, T + H / 3);
+    assert.equal(again.sent, 0);
+    assert.equal(again.over_limit, 0, 'no second over_limit row for the same role');
+    assert.equal(again.deferred, 2);
+    assert.equal(rows().filter((x) => x.status === 'over_limit').length, 2);
+    const nextDay = await run([], sent, T + 24 * H);
+    assert.equal(nextDay.sent, 2);
+    assert.equal(sent.length, 5);
+  });
+
+  it('a queued role older than 72 h is dropped, not sent', async () => {
+    await run(Array.from({ length: 5 }, (_, i) => role(i + 1)), []);
+    const sent = [];
+    const later = await run([], sent, T + 80 * H);
+    assert.equal(later.expired, 2);
+    assert.equal(sent.length, 0);
+  });
+
+  it('the same title in two cities is one message that keeps both links', async () => {
     const sent = [];
     const r = await run([role(1, { title: 'AI Engineer' }), role(2, { title: 'AI Engineer', location: 'Pune, India' })], sent);
     assert.equal(r.sent, 1);
     assert.equal(r.duplicate, 1);
-    assert.match(sent[0], /Same title also open in: (Pune|Bengaluru), India/);
+    assert.match(sent[0], /\nAlso in Pune, India: https:\/\/jobs\/2\n/);
+    assert.match(sent[0], /\nhttps:\/\/jobs\/1\n/);
   });
 
-  it('a company + title sent in the last 14 days is not sent again, from any source', async () => {
-    appendDay('2026-11-25', { key: 'himalayas:x', company: 'Acme', ats: 'himalayas', title: 'AI Engineer', location: 'Remote' }, 'sent', T - 8 * 24 * H);
+  it('a cross-post with the same application link in the last 14 days is not sent again', async () => {
+    appendDay('2026-11-25', { key: 'himalayas:x', company: 'Acme', ats: 'himalayas', title: 'AI Engineer', location: 'Remote · India', url: 'https://jobs/1?utm=himalayas' }, 'sent', T - 8 * 24 * H);
     const sent = [];
     const r = await run([role(1, { title: 'AI Engineer' })], sent);
     assert.equal(r.sent, 0);
     assert.equal(r.duplicate, 1);
-    appendDay('2026-11-10', { key: 'himalayas:y', company: 'Acme', ats: 'himalayas', title: 'ML Engineer', location: 'Remote' }, 'sent', T - 23 * 24 * H);
+    appendDay('2026-11-10', { key: 'himalayas:y', company: 'Acme', ats: 'himalayas', title: 'ML Engineer', location: 'Remote · India', url: 'https://jobs/2' }, 'sent', T - 23 * 24 * H);
     const later = await run([role(2, { title: 'ML Engineer' })], sent);
     assert.equal(later.sent, 1, 'a repeat older than 14 days goes out again');
+  });
+
+  it('another source with the same title but no shared place or link is a different opening', async () => {
+    appendDay('2026-11-25', { key: 'himalayas:z', company: 'Acme', ats: 'himalayas', title: 'AI Engineer', location: 'Remote · worldwide', url: 'https://himalayas.app/x' }, 'sent', T - 8 * 24 * H);
+    const r = await run([role(1, { title: 'AI Engineer' })], []);
+    assert.equal(r.sent, 1);
+  });
+
+  it('a "2 Locations" role whose detail fails waits and is tried again, then dropped after the last try', async () => {
+    let up = false;
+    const wd = { key: 'workday:acme:1', company: 'Acme', ats: 'workday', title: 'AI Engineer', location: '', locationPending: true, text: '', url: 'https://wd/1', postedMs: T - H, dayOnly: false, detail: 'https://wd/detail/1' };
+    const get = async () => {
+      if (!up) throw new Error('HTTP 429');
+      return { body: { jobPostingInfo: { location: 'Pune, India', additionalLocations: ['Chennai, India'], jobDescription: '<p>Python</p>' } } };
+    };
+    const sent = [];
+    const go = (min, jobs) => runRadar({ env, get, nowMs: T + min * 60000, send: async (m) => sent.push(m), sources: [{ key: 's', host: 's', read: async () => jobs }] });
+    const first = await go(0, [wd]);
+    assert.equal(first.filtered ?? 0, 0, 'not dropped on the first failure');
+    up = true;
+    const second = await go(20, []);
+    assert.equal(second.detail_retry, 1);
+    assert.equal(sent.length, 1);
+    assert.match(sent[0], /Pune, India/);
+  });
+
+  it('from the same board, a re-post in the same city is suppressed but the same title in a new city goes out', async () => {
+    appendDay('2026-11-30', role(1, { title: 'AI Engineer', more: ['Pune, India'] }), 'sent', T - 3 * 24 * H);
+    const sent = [];
+    const r = await run([role(2, { title: 'AI Engineer', location: 'Pune, India' })], sent);
+    assert.equal(r.duplicate, 1, 'Pune was named in the earlier message');
+    assert.equal(r.sent, 0);
+    const r2 = await run([role(3, { title: 'AI Engineer', location: 'Hyderabad, India' })], sent);
+    assert.equal(r2.sent, 1, 'a new city from the same board is a new opening');
+    assert.match(sent[0], /Hyderabad/);
+    const dup = rows().filter((x) => x.status === 'duplicate');
+    assert.deepEqual(dup.map((x) => `${x.key}:${x.reason}`), ['ashby:acme:2:repeat_14d'], 'every suppressed role is written down');
+  });
+
+  it('a board failing 3 times in a row backs off 20, 40 … min (at most 8 h); one good read resets it', async () => {
+    let fail = true;
+    const src = [{ key: 'b', host: 'b', read: async () => { if (fail) throw new Error('HTTP 503'); return []; } }];
+    const go = (min) => runRadar({ env, nowMs: T + min * 60000, send: async () => {}, sources: src });
+    const st = () => JSON.parse(readFileSync(join(dir, 'sources.json'), 'utf8')).b;
+    await go(0);
+    await go(20);
+    assert.equal(st().next_try, null, 'two failures: no wait yet');
+    await go(40);
+    assert.equal(st().fails, 3);
+    assert.equal(Date.parse(st().next_try), T + 60 * 60000);
+    const skipped = await go(50);
+    assert.equal(skipped.errors.length, 0);
+    assert.equal(skipped.backing_off, 1);
+    await go(60);
+    assert.equal(Date.parse(st().next_try), T + 100 * 60000, 'fourth failure waits 40 min');
+    fail = false;
+    const ok = await go(100);
+    assert.equal(ok.read, 1);
+    assert.equal(st().fails, undefined);
+    assert.equal(st().next_try, undefined);
+    assert.equal(BACKOFF_MAX_MS, 8 * H);
   });
 
   it('low scores and unchecked "2 Locations" roles are recorded as filtered, not sent', async () => {

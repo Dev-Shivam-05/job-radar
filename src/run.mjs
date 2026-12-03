@@ -12,8 +12,8 @@ import { readHimalayas } from './sources/himalayas.mjs';
 import { readJobicy } from './sources/jobicy.mjs';
 import { profileScore } from './score.mjs';
 import {
-  SEEN_KEEP_DAYS, allCompanies, appendDay, companyKey, loadPending, loadRun, loadSeen, loadSources, roleKey, savePending,
-  saveRun, saveSeen, saveSources, sentByCompanyOn, sentOn, sentRolesSince,
+  SEEN_KEEP_DAYS, addRecent, allCompanies, appendDay, companyKey, isRepeat, loadPending, loadRun, loadSeen, loadSources,
+  roleKey, savePending, saveRun, saveSeen, saveSources, sentByCompanyOn, sentOn, sentRolesSince,
 } from './store.mjs';
 import { sendMessage } from './telegram.mjs';
 
@@ -28,6 +28,9 @@ export const isQuiet = (t) => t.minutes >= QUIET_FROM || t.minutes < QUIET_UNTIL
 // A run starts every 20 min; a source due "every hour" must not slip to 80 min because a run started 1 min early.
 const SLACK_MS = 5 * 60 * 1000;
 const RUN_EVERY_MS = 20 * 60 * 1000;
+export const BACKOFF_AFTER = 3; // failures in a row before a board waits
+export const BACKOFF_MAX_MS = 8 * HOUR_MS;
+export const DETAIL_TRIES = 6; // runs (about 2 h) a "2 Locations" role waits for its detail before it is dropped
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms * Number(process.env.RADAR_RETRY_SCALE ?? 1)));
 
@@ -64,7 +67,10 @@ export async function runRadar({ get = requestJson, env = process.env, send = se
   const out = { date: t.date, read: 0, errors: [], kept: 0, fresh: 0, sent: 0, over_limit: 0, held: 0, expired: 0, send_error: null };
   const fresh = [];
 
-  const due = sources.filter((s) => !s.every || !state[s.key]?.last_read || nowMs - Date.parse(state[s.key].last_read) >= s.every - SLACK_MS);
+  // v2: a board that failed 3 times in a row waits (backoff below) instead of being hit every 20 minutes.
+  const waiting = (s) => state[s.key]?.next_try && Date.parse(state[s.key].next_try) > nowMs;
+  const due = sources.filter((s) => !waiting(s) && (!s.every || !state[s.key]?.last_read || nowMs - Date.parse(state[s.key].last_read) >= s.every - SLACK_MS));
+  out.backing_off = sources.length - sources.filter((s) => !waiting(s)).length;
   const lanes = new Map();
   for (const s of due) lanes.set(s.host, [...(lanes.get(s.host) ?? []), s]);
 
@@ -96,12 +102,26 @@ export async function runRadar({ get = requestJson, env = process.env, send = se
       } catch (err) {
         // A failing board is tried again next run; its first read is not marked until it succeeds. last_read stays as
         // it was, or one 429 from Himalayas (read once a day) would skip it for a whole day.
-        state[s.key] = { ...state[s.key], error_at: nowIso, error: err.message.slice(0, 200) };
+        // v2: after 3 failures in a row the board waits 20 min × 2^(n−3), at most 8 h; one good read resets it.
+        const fails = (state[s.key]?.fails ?? 0) + 1;
+        const wait = fails >= BACKOFF_AFTER ? Math.min(RUN_EVERY_MS * 2 ** (fails - BACKOFF_AFTER), BACKOFF_MAX_MS) : 0;
+        state[s.key] = { ...state[s.key], error_at: nowIso, error: err.message.slice(0, 200), fails, next_try: wait ? new Date(nowMs + wait).toISOString() : null };
         out.errors.push(`${s.key}: ${err.message.slice(0, 160)}`);
       }
     }
   }));
   out.fresh = fresh.length;
+
+  // v2: a Workday "2 Locations" role whose detail could not be read waits in pending and is tried again on the next
+  // runs (it is already in `seen`, so no later read would bring it back).
+  const pending = loadPending();
+  for (const job of Object.values(pending)) {
+    if (job.locationPending && job.detail) {
+      fresh.push(job);
+      delete pending[job.key];
+      out.detail_retry = (out.detail_retry ?? 0) + 1;
+    }
+  }
 
   // Descriptions for the new roles whose list had none (Greenhouse, SmartRecruiters, Workday): the hourly tag and the
   // /apply kit need them. Few per run, so one after another.
@@ -110,18 +130,26 @@ export async function runRadar({ get = requestJson, env = process.env, send = se
       try {
         fresh[i] = await enrich(job, { get });
       } catch {
-        /* title, location and link still go out */
+        /* title, location and link still go out; an unread "2 Locations" is tried again below */
+        if (job.locationPending) job.detailTries = (job.detailTries ?? 0) + 1;
       }
       await pause();
     }
     fresh[i].hourly = hourly(fresh[i]) || Boolean(fresh[i].hourlyPay);
-    delete fresh[i].detail;
+    if (!fresh[i].locationPending) delete fresh[i].detail;
   }
   // A Workday role listed as "2 Locations" is kept only if its real locations pass. v2: one whose detail could not be
-  // read is dropped, not sent as "Several locations" (a US role needing a security clearance went out that way).
-  // Then the profile score (src/score.mjs), now that the description is known; low scores are recorded, not sent.
+  // read in DETAIL_TRIES runs is dropped, not sent as "Several locations" (a US role needing a security clearance went
+  // out that way). Then the profile score (src/score.mjs), now that the description is known; low scores are recorded,
+  // not sent.
+  const retry = [];
   for (let i = fresh.length - 1; i >= 0; i--) {
     const job = fresh[i];
+    if (job.locationPending && job.detail && job.detailTries < DETAIL_TRIES) {
+      retry.push(job);
+      fresh.splice(i, 1);
+      continue;
+    }
     const early = job.locationPending ? 'location-unchecked' : dropReason(job);
     const scored = early ? null : profileScore(job);
     if (early || scored.drop) {
@@ -133,8 +161,7 @@ export async function runRadar({ get = requestJson, env = process.env, send = se
     Object.assign(job, { score: scored.score, why: scored.why, years: scored.years });
   }
 
-  const pending = loadPending();
-  for (const job of fresh) pending[job.key] = job;
+  for (const job of [...fresh, ...retry]) pending[job.key] = job;
   for (const [key, job] of Object.entries(pending)) {
     // An undated role ages from when it was first seen.
     if (!isFresh({ postedMs: job.postedMs ?? job.firstSeenMs, earliestMs: job.earliestMs }, nowMs, false)) {
@@ -150,7 +177,8 @@ export async function runRadar({ get = requestJson, env = process.env, send = se
     // posted 10 minutes ago with an exact time.
     const newest = (j) => (j.postedMs ?? j.firstSeenMs) - (j.dayOnly ? 12 * HOUR_MS : 0);
     // v2: best fit first, newest second. A role held from before v2 has no score yet.
-    for (const job of Object.values(pending)) {
+    const ready = () => Object.values(pending).filter((j) => !j.locationPending);
+    for (const job of ready()) {
       if (job.score != null) continue;
       const scored = profileScore(job);
       if (scored.drop) {
@@ -159,27 +187,38 @@ export async function runRadar({ get = requestJson, env = process.env, send = se
         out.filtered = (out.filtered ?? 0) + 1;
       } else Object.assign(job, { score: scored.score, why: scored.why, years: scored.years });
     }
-    const queue = Object.values(pending).sort((a, b) => (b.score ?? 0) - (a.score ?? 0) || newest(b) - newest(a));
+    const queue = ready().sort((a, b) => (b.score ?? 0) - (a.score ?? 0) || newest(b) - newest(a));
     let room = MAX_SENT_PER_DAY - sentOn(t.date);
-    // v2: a company + title sent in the last 14 days (any source, any city) is not sent again; the same title twice
-    // in this queue goes out once, naming the other places.
+    // v2: a company + title sent in the last 14 days is not sent again when it is the same place or came from another
+    // source (a cross-post); the same title in a new city is a new opening and goes out. The same title twice in this
+    // queue goes out once, naming the other places. Every suppressed role is written down as `duplicate`.
     const recent = sentRolesSince(t.date);
     const perCompany = sentByCompanyOn(t.date);
     const groups = new Map();
     for (const job of queue) groups.set(roleKey(job), [...(groups.get(roleKey(job)) ?? []), job]);
-    for (const [rk, [job, ...twins]] of groups) {
-      for (const twin of twins) delete pending[twin.key];
-      if (recent.has(rk)) {
-        delete pending[job.key];
-        out.duplicate = (out.duplicate ?? 0) + 1 + twins.length;
+    const duplicate = (job, reason) => {
+      appendDay(t.date, job, 'duplicate', nowMs, reason);
+      delete pending[job.key];
+      out.duplicate = (out.duplicate ?? 0) + 1;
+    };
+    for (const [job, ...twins] of groups.values()) {
+      if (isRepeat(recent, job)) {
+        for (const j of [job, ...twins]) duplicate(j, 'repeat_14d');
         continue;
       }
-      out.duplicate = (out.duplicate ?? 0) + twins.length;
-      job.more = [...new Set(twins.map((tw) => tw.location).filter((l) => l && l !== job.location))];
+      for (const twin of twins) duplicate(twin, 'same_title');
+      job.more = [...new Set([...(job.more ?? []), ...twins.map((tw) => tw.location)].filter((l) => l && l !== job.location))];
+      job.moreLinks = [...(job.moreLinks ?? []), ...twins.filter((tw) => tw.url && tw.url !== job.url).map((tw) => ({ place: tw.location, url: tw.url }))];
+      // v2: a capped role stays queued (written down once) until it is sent or passes the 72 h freshness rule. Before,
+      // it was deleted, so a strong fourth role from one company was lost for good.
       if (room <= 0 || (perCompany.get(job.company) ?? 0) >= MAX_PER_COMPANY_PER_DAY) {
-        appendDay(t.date, job, 'over_limit', nowMs, room <= 0 ? 'day_cap' : 'company_cap');
-        delete pending[job.key];
-        out.over_limit++;
+        const reason = room <= 0 ? 'day_cap' : 'company_cap';
+        if (job.capped !== reason) {
+          appendDay(t.date, job, 'over_limit', nowMs, reason);
+          job.capped = reason;
+          out.over_limit++;
+        }
+        out.deferred = (out.deferred ?? 0) + 1;
         continue;
       }
       try {
@@ -190,7 +229,7 @@ export async function runRadar({ get = requestJson, env = process.env, send = se
         break;
       }
       appendDay(t.date, job, 'sent', nowMs);
-      recent.add(rk);
+      addRecent(recent, job);
       perCompany.set(job.company, (perCompany.get(job.company) ?? 0) + 1);
       delete pending[job.key];
       out.sent++;

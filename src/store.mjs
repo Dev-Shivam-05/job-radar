@@ -1,10 +1,11 @@
 // State on the `state` branch (spec "How the pieces talk"):
-//   sources.json            { "<source key>": { first_read, last_read, error, error_at } }
+//   sources.json            { "<source key>": { first_read, last_read, error, error_at, fails, next_try } } — v2 adds
+//                           the failures in a row and when a backing-off board is tried next
 //   seen/<source key>.json  { "<job key>": last-confirmed ISO }, one file per source so a run rewrites only what changed
 //   run.json                { started_at } of the last run, so a GitHub fallback run right after one is skipped
-//   pending.json            roles held by quiet hours, sent at 07:00 IST if still ≤ 72 h old
-//   days/<IST date>.jsonl   every new role that passed the filters: sent / over_limit / filtered (the engine reads this
-//                           for /apply_<code> and the nightly status line). v2 adds score, why, years, reason, more.
+//   pending.json            roles held by quiet hours or a cap, sent later if still ≤ 72 h old
+//   days/<IST date>.jsonl   every new role: sent / over_limit / filtered / duplicate (the engine reads this for
+//                           /apply_<code> and the nightly status line). v2 adds score, why, years, reason, more.
 //   companies-added.json    { companies: [...] } appended by the engine's /company command
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -62,14 +63,27 @@ export function appendDay(date, job, status, nowMs, reason = null) {
 export const sentOn = (date) => readJsonl(`days/${date}.jsonl`).filter((r) => r.sent).length;
 
 // v2: one role, one message. A company often lists one title several times (one requisition per city) and re-posts
-// roles; 240 of the first 1,201 messages were such repeats. A title already sent for that company in the last 14 days
-// (from any source) is not sent again.
+// roles; 240 of the first 1,201 messages were such repeats. A company + title sent in the last 14 days is not sent
+// again only with evidence it is the same opening: the same place (a re-post), or the same application link (Himalayas
+// gives the company's own board link, so a cross-post has the board's URL). A new city is a new opening and goes out.
 export const DEDUPE_DAYS = 14;
 const dayBefore = (date, n) => new Date(Date.parse(`${date}T00:00:00Z`) - n * DAY_MS).toISOString().slice(0, 10);
+const placeKey = (p) => String(p ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+const urlKey = (u) => String(u ?? '').toLowerCase().replace(/^https?:\/\/(www\.)?/, '').replace(/[?#].*$/, '').replace(/\/+$/, '');
+export function addRecent(recent, job) {
+  const rk = roleKey(job);
+  const places = [job.location, ...(job.more ?? [])].map(placeKey).filter(Boolean);
+  recent.set(rk, [...(recent.get(rk) ?? []), { places, url: urlKey(job.url) }]);
+}
 export function sentRolesSince(date, days = DEDUPE_DAYS) {
-  const roles = new Set();
-  for (let i = 0; i < days; i++) for (const r of readJsonl(`days/${dayBefore(date, i)}.jsonl`)) if (r.sent) roles.add(roleKey(r));
-  return roles;
+  const recent = new Map();
+  for (let i = 0; i < days; i++) for (const r of readJsonl(`days/${dayBefore(date, i)}.jsonl`)) if (r.sent) addRecent(recent, r);
+  return recent;
+}
+export function isRepeat(recent, job) {
+  const place = placeKey(job.location);
+  const url = urlKey(job.url);
+  return (recent.get(roleKey(job)) ?? []).some((s) => (place && s.places.includes(place)) || (url && s.url === url));
 }
 
 // v2: messages sent today per company, for the per-company cap.
