@@ -31,7 +31,8 @@ const TITLE_GROUPS = [
   ['AI', 3, /\b(ai|ml|llm|llms|genai|gen ai|generative|agentic|agents?|rag|machine learning|nlp|ai-native|prompt)\b/i],
   ['Full stack', 3, /\bfull[- ]?stack\b/i],
   ['Node.js', 3, /\bnode(\.?js)?\b/i],
-  ['React', 2, /\b(react|next\.?js|frontend|front[- ]end|ui)\b/i],
+  // The 4th entry names the match: a "ZOHO UI/UX Developer" must not be told it matched React.
+  ['React', 2, /\b(react|next\.?js|frontend|front[- ]end|ui)\b/i, (t) => (/\b(react|next\.?js)\b/i.test(t) ? 'React' : 'Frontend')],
   ['TypeScript', 2, /\b(typescript|javascript|js|mern)\b/i],
   ['Python', 2, /\b(python|fastapi|django|flask)\b/i],
   ['Backend', 2, /\b(back[- ]?end|api|apis|platform|integrations?)\b/i],
@@ -43,7 +44,7 @@ const TITLE_GROUPS = [
 ];
 
 // Off-profile but not out of the question: platform-specific or a different specialism.
-const SOFT_OFF = /\b(qa|test|tester|testing|sdet|security|devsecops|appsec|salesforce|servicenow|dba|database administrator|sre|site reliability|\.net|c\+\+|c#|java|android|ios|kotlin|swift|game|unity|unreal|data engineer|big data|spark|etl|cloud operations|network|storage|linux kernel|golang|analyst)\b/i;
+const SOFT_OFF = /\b(qa|test|tester|testing|sdet|security|devsecops|appsec|salesforce|servicenow|dba|database administrator|sre|site reliability|\.net|c\+\+|c#|java|android|ios|kotlin|swift|ruby|rails|php|laravel|wordpress|zoho|game|unity|unreal|data engineer|big data|spark|etl|cloud operations|network|storage|linux kernel|golang|analyst)\b/i;
 
 // Description terms: +1 each, at most +4. These are the skills on his CV.
 const TEXT_TERMS = [
@@ -97,10 +98,10 @@ export function profileScore(job) {
 
   let score = 0;
   const why = [];
-  for (const [name, w, re] of TITLE_GROUPS) {
+  for (const [name, w, re, label] of TITLE_GROUPS) {
     if (re.test(title)) {
       score += w;
-      if (name !== 'Software') why.push(name);
+      if (name !== 'Software') why.push(label ? label(title) : name);
     }
   }
   let extra = 0;

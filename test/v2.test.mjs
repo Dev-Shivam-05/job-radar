@@ -24,6 +24,17 @@ const T = Date.parse('2026-12-03T03:30:00Z'); // 09:00 IST
 describe('profile score', () => {
   const scoreOf = (title, text = '') => profileScore({ title, text });
 
+  // Both passed the dry run of 4 Dec 2026.
+  it('another stack (Ruby, Zoho) no longer passes on a thin match', () => {
+    assert.equal(scoreOf('Ruby Engineer', 'Build LLM data. At least 1 year of experience.').drop, 'low-score');
+    assert.equal(scoreOf('ZOHO UI/UX Developer').drop, 'low-score');
+  });
+
+  it('a UI title without React says Frontend, not React', () => {
+    assert.deepEqual(scoreOf('UI Engineer Intern').why, ['Frontend', 'Entry level']);
+    assert.ok(scoreOf('React Developer').why.includes('React'));
+  });
+
   it('drops off-profile domains that were a third of the alerts', () => {
     for (const t of ['Firmware Developer (C/C++ - Security)', 'VLSI ASIC Logic Design Engineer', 'SDS S/4 HANA ABAP Developer',
       'BMS Hardware Engineer (Analog)', 'Developer : C++/ADAS', 'Technical Support Engineer 2', 'Advisory Solution Consultant - Presales',
