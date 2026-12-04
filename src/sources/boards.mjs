@@ -52,7 +52,7 @@ export const fromWorkable = (c, body, nowMs) => (body?.jobs ?? []).map((j) => {
   const day = ms(j.published_on ?? j.created_at);
   return job(c, j.shortcode, {
     title: j.title ?? '', location: [j.city, j.state, j.country, ...(j.locations ?? []).map((l) => l.country), j.telecommuting ? 'Remote' : null].filter(Boolean).join(' · '),
-    text: '', url: j.url ?? j.shortlink, postedMs: day, dayOnly: day != null, ageDays: day == null ? null : Math.max(0, Math.floor((nowMs - day) / DAY_MS)),
+    text: '', url: j.url ?? j.shortlink, postedMs: day, earliestMs: day, dayOnly: day != null, ageDays: day == null ? null : Math.max(0, Math.floor((nowMs - day) / DAY_MS)),
     employment: j.employment_type ?? null,
   });
 });
@@ -83,7 +83,9 @@ export const fromWorkday = (c, postings, nowMs) => postings.map((j) => {
   return job(c, j.externalPath, {
     title: j.title ?? '', location: several ? '' : (j.locationsText ?? ''), locationPending: several, text: '',
     url: `https://${c.slug}.${c.wd}.myworkdayjobs.com/en-US/${c.site}${j.externalPath}`,
-    postedMs: age == null ? null : nowMs - age * DAY_MS, dayOnly: age != null, ageDays: age, employment: null,
+    // "Posted 2 Days Ago" can be up to 3 days old, so the 72 h rule is judged on the earliest it can have been posted.
+    postedMs: age == null ? null : nowMs - age * DAY_MS, earliestMs: age == null ? null : nowMs - (age + 1) * DAY_MS,
+    dayOnly: age != null, ageDays: age, employment: null,
     detail: `https://${c.slug}.${c.wd}.myworkdayjobs.com/wday/cxs/${c.slug}/${c.site}${j.externalPath}`,
   });
 });
@@ -98,8 +100,9 @@ export async function readBoard(c, { get, nowMs, pause }) {
   let total = 0; // Workday sends the total on the first page only; later pages say 0.
   for (let page = 0; page < WORKDAY_MAX_PAGES; page++) {
     if (page > 0) await pause();
+    // transport 'node': Workday refuses Node's fetch with HTTP 429 (src/lib/http.mjs).
     const { body } = await get('workday', url, {
-      method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json' },
+      method: 'POST', transport: 'node', headers: { 'content-type': 'application/json', accept: 'application/json' },
       body: JSON.stringify({ appliedFacets: {}, limit: WORKDAY_PAGE, offset: page * WORKDAY_PAGE, searchText: '' }),
     }, { delays: [] });
     const rows = body?.jobPostings ?? [];
@@ -113,7 +116,7 @@ export async function readBoard(c, { get, nowMs, pause }) {
 // The description, for the hourly tag (W8) and the /apply kit. Only for new roles that passed the filters.
 export async function enrich(j, { get }) {
   if (!j.detail) return j;
-  const { body } = await get(`${j.ats} detail`, j.detail, { headers: { accept: 'application/json' } }, { delays: [] });
+  const { body } = await get(`${j.ats} detail`, j.detail, { headers: { accept: 'application/json' }, ...(j.ats === 'workday' ? { transport: 'node' } : {}) }, { delays: [] });
   let text = '';
   if (j.ats === 'workday') text = htmlToText(body?.jobPostingInfo?.jobDescription ?? '');
   else if (j.ats === 'greenhouse') text = htmlToText(htmlToText(body?.content ?? '')); // escaped HTML: decode twice
