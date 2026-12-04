@@ -9,6 +9,7 @@
   },
   "scripts": {
     "radar": "node src/run.mjs",
+    "dry-run": "node src/dry-run.mjs",
     "test": "node --test \"test/**/*.test.mjs\""
   }
 }

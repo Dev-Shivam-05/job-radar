@@ -57,5 +57,11 @@ readers lose each other's messages. A test checks this.
 ## Develop
 ```
 npm test
+npm run dry-run    # reads every board for real; sends nothing, commits nothing; writes dry-run/report.txt
 ```
+`npm run dry-run -- --cache <dir>` keeps the board responses, so a rule change can be re-checked against the same jobs.
+To see what would be sent right now instead of the whole last 72 hours, pass `--out` a copy of the `state` branch.
+
+Some Workday boards sit behind a bot check that can refuse any automated read. The radar does not try to get past it:
+the board backs off and the engine's nightly status names it.
 Node 22+, no dependencies.

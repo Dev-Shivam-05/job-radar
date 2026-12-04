@@ -20,6 +20,8 @@ const brief = (text, n) => String(text ?? '').replace(/<style[\s\S]*?<\/style>/g
 // Workday answers Node's built-in fetch with HTTP 429 on every read since 16 Nov 2026, with or without a User-Agent,
 // but answers the same request from node:https with a User-Agent (measured 2026-12-03). Boards that need it pass
 // `transport: 'node'`. A small Response-like object keeps request() the same for both paths.
+// 2026-12-04: Workday's edge answered node:https with a bot-check page from the same PC. That is the site refusing
+// automated reads; do not add another way around it. The board backs off and shows in the nightly status.
 export function nodeRequest(url, { method = 'GET', headers = {}, body } = {}, timeoutMs = 30000) {
   const u = new URL(url);
   const lib = u.protocol === 'http:' ? http : https;
